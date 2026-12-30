@@ -1,0 +1,23 @@
+name: SPARE toolchain gate
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spare-cad-template
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify CAD on Sprites 2
+        env:
+          SPRITES_API_TOKEN: ${{ secrets.SPRITES_API_TOKEN }}
+        run: python3 scripts/toolchain_gate.py
