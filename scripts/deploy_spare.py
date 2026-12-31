@@ -54,7 +54,7 @@ def service(checkpoint, release):
             "argv": [
                 "bash",
                 "-c",
-                'export SPRITES_API_TOKEN="$(cat .controller-token)"; test -n "$SPRITES_API_TOKEN" && exec .venv/bin/python -m controller.app',
+                'set -eu; SPRITES_API_TOKEN="$(cat .controller-token)"; export SPRITES_API_TOKEN; : "${SPRITES_API_TOKEN:?missing controller token}"; exec .venv/bin/python -m controller.app',
             ],
             "env": env,
         },
@@ -74,8 +74,8 @@ def verify_health(url, checkpoint):
                 and data["template_checkpoint"] == checkpoint
             ):
                 return data
-        except (URLError, TimeoutError, KeyError, ValueError):
-            pass
+        except (URLError, TimeoutError, KeyError, ValueError) as exc:
+            print(f"Health check retry: {exc}", flush=True)
         time.sleep(3)
     raise RuntimeError("Public health did not confirm the new checkpoint")
 
