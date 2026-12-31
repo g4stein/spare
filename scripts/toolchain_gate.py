@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 API = "https://api.sprites.dev/v1/sprites"
-ORG = "g4stein"
+ORG = os.getenv("FLY_ORG", "").strip() or "dy-dx"
 TEMPLATE = "spare-cad-template"
 WORKER = Path(__file__).resolve().parents[1] / "worker/cad_verify.py"
 DENY = {"rules": [{"domain": "*", "action": "deny"}]}
@@ -66,7 +66,7 @@ def decode(response, stream):
 def request(method, path="", body=None, timeout=120):
     token = os.environ.get("SPRITES_API_TOKEN")
     if not token:
-        raise RuntimeError("Missing SPRITES_API_TOKEN for g4stein")
+        raise RuntimeError(f"Missing SPRITES_API_TOKEN for {ORG}")
     headers = {
         "Authorization": "Bearer " + token,
         "Sprites-Api-Version": "2026-12-01",
@@ -129,7 +129,7 @@ def ensure_template():
         info = request("GET", "/" + TEMPLATE)
     if info.get("backend") != "sprites_2":
         raise RuntimeError(
-            "Select Sprites 2 in g4stein organization settings before using this template"
+            f"Select Sprites 2 in {ORG} organization settings before using this template"
         )
     return info
 

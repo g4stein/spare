@@ -19,5 +19,6 @@ jobs:
           persist-credentials: false
       - name: Verify CAD on Sprites 2
         env:
+          FLY_ORG: ${{ vars.FLY_ORG || 'dy-dx' }}
           SPRITES_API_TOKEN: ${{ secrets.SPRITES_API_TOKEN }}
         run: python3 scripts/toolchain_gate.py
