@@ -37,7 +37,10 @@ install_pkg() {
 # Never unlink dpkg's advisory locks. The kernel releases them when the owner exits.
 RECOVER = """
 for i in {1..30}; do
-    if ! pgrep -x 'apt|apt-get|dpkg' >/dev/null; then
+    rc=0
+    pgrep -x 'apt|apt-get|dpkg' >/dev/null || rc=$?
+    if (( rc > 1 )); then exit "$rc"; fi
+    if (( rc == 1 )); then
         root dpkg --force-confold --configure -a
         echo "dpkg ready"
         exit 0
@@ -46,6 +49,17 @@ for i in {1..30}; do
 done
 echo "Package manager still active after 30s; retry when it exits" >&2
 exit 1
+"""
+CACHE = """set -eu
+if ! cd /home/sprite/spare; then echo missing; exit 0; fi
+if command -v openscad && (command -v prusa-slicer || command -v slic3r) &&
+   .venv/bin/python -c 'import trimesh, numpy, sys; assert sys.version_info >= (3,11)'; then
+    mkdir -p worker
+    echo /home/sprite/spare/.venv/bin/python > .worker-python
+    echo cached
+else
+    echo missing
+fi
 """
 CONTROL = "curl -sSI --max-time 10 https://example.com"
 OPENSCAD = """
@@ -136,6 +150,8 @@ def request(method, path="", body=None, timeout=120, on_event=None):
         "Sprites-Api-Version": "2026-12-01",
         "Content-Type": "application/json",
     }
+    if path.endswith("/exec"):
+        headers["Accept"] = "application/x-ndjson"
     if method == "GET":
         headers["Accept"] = "application/json"
     req = Request(
@@ -146,6 +162,17 @@ def request(method, path="", body=None, timeout=120, on_event=None):
     )
     try:
         with urlopen(req, timeout=timeout) as response:
+            if path.endswith("/exec") and response.headers.get_content_type() not in (
+                "application/x-ndjson",
+                "application/ndjson",
+                "application/json",
+                "text/plain",
+            ):
+                raise APIError(
+                    response.status,
+                    "Expected Sprites 2 NDJSON exec events, received "
+                    + response.headers.get_content_type(),
+                )
             stream = response.headers.get_content_type() in (
                 "application/x-ndjson",
                 "application/ndjson",
@@ -164,30 +191,36 @@ def execute(name, script, timeout=210, *, worker=False, on_event=None):
         "POST",
         f"/{name}/exec",
         {
-            "argv": ["bash", "-lc", script],
+            "argv": ["bash", "-c", script],
             "timeout_ms": timeout * 1000,
+            "max_output_bytes": 10485760,
             "stream": on_event is not None,
         },
         timeout + 30,
         **({"on_event": on_event} if on_event else {}),
     )
-    if result.get("type") != "exec" or result.get("truncated") or result.get("lossy"):
-        raise RuntimeError("Missing or incomplete exec result")
-    # The worker exits 1 after writing a structured ERROR with the failed step.
+    status = result.get("exit_status")
+    stdout = result.get("stdout") or ""
+    stderr = result.get("stderr") or ""
+    detail = f"exec exit {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
     if (
-        worker
-        and result.get("exit_status") == 1
-        and result.get("stdout")
-        and json.loads(result["stdout"])["status"] == "ERROR"
+        result.get("type") != "exec"
+        or type(status) is not int
+        or result.get("truncated")
+        or result.get("lossy")
     ):
-        return result["stdout"]
-    if result.get("exit_status") != 0:
-        raise RuntimeError(
-            f"exec exit {result.get('exit_status')}: "
-            + result.get("stderr", "")[-1800:]
-            + result.get("stdout", "")[-650:]
-        )
-    return result.get("stdout", "")
+        raise RuntimeError("Incomplete exec result: " + detail)
+    if status == 0:
+        return stdout
+    if worker and status == 1:
+        try:
+            report = json.loads(stdout)
+        except ValueError:
+            report = None
+        if isinstance(report, dict) and report.get("status") == "ERROR":
+            print(detail, file=sys.stderr, flush=True)
+            return stdout
+    raise RuntimeError(detail)
 
 
 def upload(name, relative, data):
@@ -214,7 +247,10 @@ def upload(name, relative, data):
             30,
         )
     except Exception:
-        execute(name, f"rm -f {tmp}", 30)
+        try:
+            execute(name, f"rm -f {tmp}", 30)
+        except (RuntimeError, OSError) as exc:
+            print(f"Upload cleanup failed: {exc}", file=sys.stderr)
         raise
 
 
@@ -263,6 +299,7 @@ class Gate:
             "organization",
             "template",
             "limit",
+            "template cache",
             *INSTALL_STEPS,
             "upload",
         ):
@@ -319,7 +356,16 @@ class Gate:
             print(f"{label} complete: {detail}", flush=True)
             return detail
 
+        with self.step("template cache") as notes:
+            cached = execute(TEMPLATE, CACHE, 30).rstrip().splitlines()[-1:] == [
+                "cached"
+            ]
+            notes.append("cached on persistent disk" if cached else "setup required")
         for label, (command, timeout) in INSTALL_STEPS.items():
+            if cached and command != CONTROL:
+                print(f"{label}: PASS (cached on persistent disk)", flush=True)
+                self.rows[label] = ("PASS", None, "cached on persistent disk")
+                continue
             with self.step(label) as notes:
                 try:
                     notes.append(run(label, command, timeout))

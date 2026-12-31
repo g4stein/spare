@@ -220,9 +220,9 @@ def test_api(tmp_path, monkeypatch):
 
 def test_upload_and_stream(monkeypatch, tmp_path):
     def fake(method, path, body, timeout, **kwargs):
-        assert body["argv"][:2] == ["bash", "-lc"] and len(body["argv"][2]) < 4096
+        assert body["argv"][:2] == ["bash", "-c"] and len(body["argv"][2]) < 4096
         subprocess.run(
-            ["bash", "-c", body["argv"][2]],
+            body["argv"],
             check=True,
             env={**os.environ, "HOME": str(tmp_path)},
         )
@@ -422,3 +422,55 @@ def test_profile_reuse_and_limits(tmp_path, monkeypatch):
             ).status_code
             == 429
         )
+
+
+def test_cached_install(monkeypatch):
+    calls = []
+
+    def execute(name, script, timeout):
+        calls.append(script)
+        return "/usr/bin/openscad\ncached\n" if script == api.CACHE else "HTTP 200"
+
+    monkeypatch.setattr(api, "execute", execute)
+    gate = api.Gate()
+    gate.install()
+    assert calls == [api.CACHE, api.SETUP + api.CONTROL]
+    assert gate.rows["dpkg recovery"] == ("PASS", None, "cached on persistent disk")
+
+
+@pytest.mark.parametrize("status", [0, 1, 2])
+def test_recovery_exit(monkeypatch, status):
+    def request(method, path, body, timeout):
+        assert body["argv"][:2] == ["bash", "-c"]
+        proc = subprocess.run(body["argv"], text=True, capture_output=True, check=False)
+        return {
+            "type": "exec",
+            "exit_status": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        }
+
+    monkeypatch.setattr(api, "request", request)
+    script = (
+        api.SETUP
+        + f"pgrep() {{ return 1; }}\nroot() {{ return {status}; }}\n"
+        + api.RECOVER
+    )
+    if not status:
+        assert api.execute("test", script) == "dpkg ready\n"
+    else:
+        with pytest.raises(RuntimeError, match=f"exec exit {status}"):
+            api.execute("test", script)
+
+
+def test_success_text_cannot_mask_failure(monkeypatch):
+    result = {
+        "type": "exec",
+        "exit_status": 1,
+        "stdout": "dpkg ready" + "a" * 3000,
+        "stderr": "reason" + "b" * 3000,
+    }
+    monkeypatch.setattr(api, "request", lambda *args: result)
+    with pytest.raises(RuntimeError) as err:
+        api.execute("test", "true")
+    assert result["stdout"] in str(err.value) and result["stderr"] in str(err.value)
