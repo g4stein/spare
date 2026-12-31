@@ -38,17 +38,106 @@ def timed(report, name):
         report["timings_ms"][name] = (perf_counter_ns() - start) / 1e6
 
 
+FAMILY_FIELDS = {
+    "drawer_handle": FIELDS,
+    "adjustment_knob": (
+        "shaft_diameter_mm",
+        "d_flat_depth_mm",
+        "outer_diameter_mm",
+        "knob_height_mm",
+        "knurl_count",
+        "tolerance_mm",
+    ),
+    "cable_clip": (
+        "cable_diameter_mm",
+        "slot_count",
+        "desk_thickness_mm",
+        "wall_thickness_mm",
+        "tolerance_mm",
+    ),
+}
+MAXIMUM = dict(zip(FIELDS, (170, 70, 35, 6, 12, 1), strict=True)) | {
+    "shaft_diameter_mm": 20,
+    "d_flat_depth_mm": 10,
+    "outer_diameter_mm": 75,
+    "knob_height_mm": 50,
+    "knurl_count": 48,
+    "cable_diameter_mm": 16,
+    "slot_count": 8,
+    "desk_thickness_mm": 55,
+}
+
+
 def dimensions(data):
     if not isinstance(data, dict):
         raise TypeError("Expected a JSON object")
-    p = {"tolerance_mm": 0.25, **data}
-    if set(p) != {*FIELDS, "variant"} or p["variant"] not in VARIANTS:
-        raise ValueError(f"Expected {FIELDS} and variant in {VARIANTS}")
-    for key in FIELDS:
+    p = {"family": "drawer_handle", "tolerance_mm": 0.25, **data}
+    fields = FAMILY_FIELDS.get(p["family"], ())
+    if (
+        not fields
+        or set(p) != {*fields, "family", "variant"}
+        or p["variant"] not in VARIANTS
+    ):
+        raise ValueError(f"Expected {fields} and variant in {VARIANTS}")
+    for key in fields:
         v = p[key]
         if type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 10000:
-            raise ValueError(f"Invalid millimetre value for {key}")
+            raise ValueError(f"Invalid number for {key}")
+        if key.endswith("_count") and type(v) is not int:
+            raise ValueError(f"{key} must be an integer")
     return p
+
+
+def clip_dims(p):
+    wall = p["wall_thickness_mm"] + (0.8 if p["variant"] == "reinforced" else 0)
+    diameter = p["cable_diameter_mm"] + 2 * p["tolerance_mm"]
+    gap = p["desk_thickness_mm"] + 2 * p["tolerance_mm"]
+    pitch = diameter + wall
+    width = wall + max(18, pitch * p["slot_count"])
+    depth = {"minimal": 10, "reinforced": 15, "low_support": 12}[p["variant"]]
+    return wall, diameter, gap, pitch, width, depth
+
+
+def knob_scad(p):
+    # Through D-bore, open along the print axis. Leave a continuous base ring.
+    d = p["outer_diameter_mm"]
+    h = p["knob_height_mm"]
+    n = p["knurl_count"]
+    radius = p["shaft_diameter_mm"] / 2 + p["tolerance_mm"]
+    flat = radius - p["d_flat_depth_mm"]
+    flute = {"minimal": 1.1, "reinforced": 0.65, "low_support": 0.85}[p["variant"]]
+    ring = {"minimal": 0.8, "reinforced": 2, "low_support": 1.2}[p["variant"]]
+    return f"""// SPARE D-shaft knob | {p["variant"]}
+$fn=96;
+difference() {{
+  cylinder(d={d}, h={h});
+  translate([0,0,-0.1]) linear_extrude({h + 0.2})
+    intersection() {{
+      circle(r={radius}/cos(180/$fn));
+      translate([-50,-50]) square([{50 + flat},100]);
+    }}
+  for(i=[0:{n - 1}]) rotate([0,0,i*360/{n}])
+    translate([{d / 2},0,{ring}]) cylinder(r={flute},h={h},$fn=20);
+}}
+"""
+
+
+def clip_scad(p):
+    wall, d, gap, pitch, width, depth = clip_dims(p)
+    top = gap + 2 * wall + d
+    throat = d * (0.88 if p["variant"] == "low_support" else 0.78)
+    return f"""// SPARE edge clip | {p["variant"]} | print on side
+$fn=96;
+linear_extrude({depth}) difference() {{
+  square([{width},{top}]);
+  translate([{wall},{wall}]) square([{width + 1},{gap}]);
+  for (i=[0:{p["slot_count"] - 1}])
+    translate([{width}-({pitch}*(i+0.5)),{top - d / 2}]) {{
+      circle(r={d / 2}/cos(180/$fn));
+      translate([{-throat / 2},0]) square([{throat},{d}]);
+    }}
+}}
+"""
 
 
 def bar_depth(p):
@@ -65,13 +154,70 @@ def feasibility(p):
 
     def require(key, minimum, zone, why):
         if q[key] < minimum - 1e-9:
-            q[key] = fixes[key] = math.ceil(minimum * 1000 - 1e-8) / 1000
+            q[key] = fixes[key] = (
+                math.ceil(minimum)
+                if key.endswith("_count")
+                else math.ceil(minimum * 1000 - 1e-8) / 1000
+            )
             zones.append(zone)
             reasons.append(why)
 
-    require("screw_diameter_mm", 0.1, "screw", "nonphysical screw diameter")
-    require("tolerance_mm", 0, "bore", "negative radial tolerance")
+    def maximum(key, upper, zone, why):
+        if q[key] > upper:
+            q[key] = fixes[key] = upper
+            zones.append(zone)
+            reasons.append(why)
+
+    def result():
+        return {
+            "rejection_reason": ", ".join(reasons) or None,
+            "interference_zones": zones,
+            "suggested_fix": fixes,
+        }
+
+    for key in FAMILY_FIELDS[q["family"]]:
+        maximum(key, MAXIMUM[key], key, f"{key} exceeds {MAXIMUM[key]}")
+    require("tolerance_mm", 0, "fit", "negative radial tolerance")
+    if q["family"] == "adjustment_knob":
+        require("shaft_diameter_mm", 2, "shaft", "shaft below 2 mm")
+        require("d_flat_depth_mm", 0.3, "D-flat", "flat too shallow")
+        maximum(
+            "d_flat_depth_mm",
+            q["shaft_diameter_mm"] / 2,
+            "D-flat",
+            "flat crosses shaft center",
+        )
+        require("knob_height_mm", 6, "hub", "hub below 6 mm")
+        require("knurl_count", 4, "grip", "fewer than four flutes")
+        flute = {"minimal": 1.1, "reinforced": 0.65, "low_support": 0.85}[q["variant"]]
+        bore = (q["shaft_diameter_mm"] + 2 * q["tolerance_mm"]) / math.cos(math.pi / 96)
+        require(
+            "outer_diameter_mm",
+            bore + 2 * (flute + 1.6),
+            "hub wall",
+            "flutes intersect shaft wall",
+        )
+        require(
+            "outer_diameter_mm",
+            (2 * flute + 0.4) / math.sin(math.pi / q["knurl_count"]),
+            "knurls",
+            "adjacent flutes collide",
+        )
+        return result()
     require("wall_thickness_mm", 1.6, "wall", "thin wall")
+    if q["family"] == "cable_clip":
+        require("slot_count", 1, "slots", "at least one cable slot required")
+        require("desk_thickness_mm", 3, "desk opening", "desk below 3 mm")
+        require("cable_diameter_mm", 2, "channel", "cable below 2 mm")
+        wall, _, _, pitch, _, _ = clip_dims(q)
+        maximum(
+            "slot_count",
+            math.floor((195 - wall) / pitch),
+            "build plate",
+            "channels exceed 195 mm print envelope",
+        )
+        return result()
+    require("screw_diameter_mm", 0.1, "screw", "nonphysical screw diameter")
     d = q["screw_diameter_mm"]
     # Circumscribe a 96-sided hole around the requested clearance circle.
     bore = (d + 2 * q["tolerance_mm"]) / math.cos(math.pi / 96)
@@ -87,20 +233,26 @@ def feasibility(p):
         "mounts",
         "spacing below 25 mm or intersecting bosses",
     )
+    maximum(
+        "hole_spacing_mm",
+        195 - q["bar_width_mm"],
+        "build plate",
+        "handle exceeds 195 mm print envelope",
+    )
     require(
         "handle_height_mm",
         bar_depth(q) + max(d, 1.6),
         "grip",
         "insufficient post depth",
     )
-    return {
-        "rejection_reason": ", ".join(reasons) or None,
-        "interference_zones": zones,
-        "suggested_fix": fixes,
-    }
+    return result()
 
 
 def scad(p):
+    if p["family"] == "adjustment_knob":
+        return knob_scad(p)
+    if p["family"] == "cable_clip":
+        return clip_scad(p)
     spacing, h, w, _, d, t = (p[k] for k in FIELDS)
     # Invert the low-support variant onto its flat grip. Holes open upwards.
     transform = (
@@ -173,12 +325,44 @@ def clearance(mesh, p):
     return all(abs(r - target) < 0.001 for r in measured), measured
 
 
+def profile_clearance(mesh, p):
+    # Intersect a true STL cross-section with a transverse line through the fit.
+    knob = p["family"] == "adjustment_knob"
+    if knob:
+        d = p["outer_diameter_mm"]
+        expected = [d, d, p["knob_height_mm"]]
+        r = p["shaft_diameter_mm"] / 2 + p["tolerance_mm"]
+        checks = [(0, [-r, r - p["d_flat_depth_mm"]])]
+    else:
+        wall, d, gap, pitch, width, depth = clip_dims(p)
+        expected = [width, gap + 2 * wall + d, depth]
+        checks = [(wall + gap / 2, [wall])]
+        for i in range(p["slot_count"]):
+            x = width - pitch * (i + 0.5)
+            checks.append((expected[1] - d / 2, [x - d / 2, x + d / 2]))
+    lines = trimesh.intersections.mesh_plane(
+        mesh, [0, 0, 1], [0, 0, expected[2] * 0.53]
+    )
+    a, b = lines[:, 0], lines[:, 1]
+    for y, targets in checks:
+        keep = (a[:, 1] > y) != (b[:, 1] > y)
+        delta = b[keep] - a[keep]
+        xs = a[keep, 0] + (y - a[keep, 1]) * delta[:, 0] / delta[:, 1]
+        if any(not np.any(abs(xs - t) < 0.015) for t in targets):
+            return expected, False
+    return expected, True
+
+
 def inspect_stl(path, p):
     mesh = trimesh.load_mesh(path)
-    w = p["bar_width_mm"]
-    expected = [p["hole_spacing_mm"] + w, w, p["handle_height_mm"]]
     volume = float(mesh.volume) / 1000
-    clear, radii = clearance(mesh, p)
+    radii = []
+    if p["family"] == "drawer_handle":
+        w = p["bar_width_mm"]
+        expected = [p["hole_spacing_mm"] + w, w, p["handle_height_mm"]]
+        clear, radii = clearance(mesh, p)
+    else:
+        expected, clear = profile_clearance(mesh, p)
     return {
         "watertight": bool(mesh.is_watertight),
         "solid": bool(mesh.is_volume),
@@ -198,11 +382,13 @@ def slice_stl(folder, p, report):
             continue
         report["slicer"] = tool
         args = ["--export-gcode"] if tool == "prusa-slicer" else []
-        if p["variant"] != "low_support":
+        if p["family"] == "drawer_handle" and p["variant"] != "low_support":
             args.append("--support-material")
         proc = subprocess.run(
             [
-                tool,
+                "/usr/bin/prusa-slicer"
+                if tool == "prusa-slicer" and Path("/usr/bin/prusa-slicer").is_file()
+                else tool,
                 *args,
                 "--filament-diameter",
                 "1.75",
@@ -285,13 +471,14 @@ def parse_gcode(path):
     return {
         "layer_count": len(layers),
         "filament_mm": used or filament,
+        "filament_g": (used or filament) * math.pi * 0.875**2 * 1.24 / 1000,
         "estimated_time_s": estimate or round(seconds, 3),
         "time_source": "slicer" if estimate else "feedrate",
         "preview_segments": [segments[i] for i in indices],
     }
 
 
-def verify(raw, folder):
+def verify(raw, folder, progress=None):
     folder.mkdir(parents=True, exist_ok=True)
     start = perf_counter_ns()
     r = {
@@ -317,13 +504,19 @@ def verify(raw, folder):
         else:
             with timed(r, "scad"):
                 (folder / "handle.scad").write_text(scad(p))
+            if progress:
+                progress("openscad")
             with timed(r, "openscad"):
                 compile_stl(folder, r)
+            if progress:
+                progress("trimesh")
             with timed(r, "trimesh"):
                 r["metrics"] = inspect_stl(folder / "handle.stl", p)
                 for key in ("watertight", "solid", "bounds_ok", "mounting_clearance"):
                     if not r["metrics"][key]:
                         raise ValueError(f"Mesh failed {key}")
+            if progress:
+                progress("slicer")
             with timed(r, "slicer"):
                 slice_stl(folder, p, r)
             with timed(r, "gcode"):
@@ -341,7 +534,14 @@ def verify(raw, folder):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=Path("."))
+    parser.add_argument("--progress", action="store_true")
     args = parser.parse_args()
-    result = verify(sys.stdin.read(), args.out)
+    result = verify(
+        sys.stdin.read(),
+        args.out,
+        (lambda stage: print(stage, file=sys.stderr, flush=True))
+        if args.progress
+        else None,
+    )
     print(json.dumps(result))
     sys.exit(int(result["status"] == "ERROR"))

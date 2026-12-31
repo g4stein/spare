@@ -1,0 +1,25 @@
+name: Deploy SPARE
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spare-cad-template
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify golden image and deploy public controller
+        env:
+          FLY_ORG: ${{ vars.FLY_ORG || 'dy-dx' }}
+          BOX_CONNECTION_ID: ${{ vars.BOX_CONNECTION_ID }}
+          SPRITES_API_TOKEN: ${{ secrets.SPRITES_API_TOKEN }}
+        run: python3 -m scripts.deploy_spare
