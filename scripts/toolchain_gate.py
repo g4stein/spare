@@ -19,21 +19,80 @@ TEMPLATE = "spare-cad-template"
 WORKER = Path(__file__).resolve().parents[1] / "worker/cad_verify.py"
 DENY = {"rules": [{"domain": "*", "action": "deny"}]}
 VARIANTS = ("minimal", "reinforced")
-INSTALL = """set -eu
-sudo apt-get -qq update
-install() { sudo env DEBIAN_FRONTEND=noninteractive apt-get -y -qq install "$@"; }
-install openscad python3-venv curl
-install prusa-slicer || install slic3r
+# Each command runs in a fresh shell. Keep the socket deadline above the VM deadline.
+SETUP = """set -eu
+export DEBIAN_FRONTEND=noninteractive
+root() { sudo -n env DEBIAN_FRONTEND=noninteractive "$@"; }
+apt_run() {
+    root apt-get -o DPkg::Lock::Timeout=30 -o Dpkg::Options::=--force-confold \
+        -o Acquire::Retries=1 -o Acquire::https::Timeout=20 -o Acquire::http::Timeout=20 "$@"
+}
+install_pkg() {
+    apt_run install -y --no-install-recommends "$1"
+}
+"""
+# Never unlink dpkg's advisory locks. The kernel releases them when the owner exits.
+RECOVER = """
+for i in {1..30}; do
+    if ! pgrep -x 'apt|apt-get|dpkg' >/dev/null; then
+        root dpkg --force-confold --configure -a
+        echo "dpkg ready"
+        exit 0
+    fi
+    sleep 1
+done
+echo "Package manager still active after 30s; retry when it exits" >&2
+exit 1
+"""
+CONTROL = "curl -sSI --max-time 10 https://example.com"
+OPENSCAD = """
+if ! command -v openscad >/dev/null; then
+    apt_run update
+    install_pkg openscad
+fi
+command -v openscad
+"""
+SLICER = """
+if command -v prusa-slicer || command -v slic3r; then exit 0; fi
+if ! compgen -G '/var/lib/apt/lists/*_Packages*' >/dev/null; then apt_run update; fi
+install_pkg prusa-slicer
+command -v prusa-slicer
+"""
+FALLBACK = """
+if command -v prusa-slicer || command -v slic3r; then exit 0; fi
+install_pkg slic3r
+command -v slic3r
+"""
+PYTHON = """
 mkdir -p ~/spare/worker
 cd ~/spare
-/usr/bin/python3 -m venv .venv
-.venv/bin/python -c 'import sys; assert sys.version_info >= (3,11)'
-.venv/bin/python -m pip install -q trimesh numpy
-curl -q -sS --max-time 12 -o /dev/null https://example.org/
+check() { "$1" -c 'import trimesh, numpy, sys; assert sys.version_info >= (3, 11)' 2>/dev/null; }
+if check python3; then
+    interpreter=$(command -v python3)
+else
+    interpreter="$PWD/.venv/bin/python"
+    if ! check "$interpreter"; then
+        if ! /usr/bin/python3 -m venv .venv; then
+            install_pkg python3-venv
+            /usr/bin/python3 -m venv .venv
+        fi
+        "$interpreter" -m pip install -q --retries 1 --timeout 20 trimesh numpy
+        check "$interpreter"
+    fi
+fi
+echo "$interpreter" > .worker-python
+echo "$interpreter ready"
 """
+INSTALL_STEPS = {
+    "dpkg recovery": (RECOVER, 150),
+    "A / curl control": (CONTROL, 30),
+    "B / OpenSCAD": (OPENSCAD, 210),
+    "C / slicer": (SLICER, 180),
+    "D / Python": (PYTHON, 210),
+}
 PROBE = """set -eu
 rc=0
-curl -q -sS --max-time 12 -o /dev/null https://example.org/ || rc=$?
+curl -q -sS --max-time 12 -o /dev/null https://example.com || rc=$?
 case "$rc" in
   6|7|28) echo "curl exit $rc" ;;
   *) echo "Unexpected curl exit $rc" >&2; exit 1 ;;
@@ -93,7 +152,7 @@ def request(method, path="", body=None, timeout=120):
         raise APIError(exc.code, exc.read().decode(errors="replace")) from exc
 
 
-def execute(name, script, timeout=420, *, worker=False):
+def execute(name, script, timeout=210, *, worker=False):
     result = request(
         "POST",
         f"/{name}/exec",
@@ -164,7 +223,7 @@ class Gate:
             "organization",
             "template",
             "limit",
-            "install + curl control",
+            *INSTALL_STEPS,
             "upload",
         ):
             self.plan(task)
@@ -210,6 +269,30 @@ class Gate:
                 " ".join(notes),
             )
 
+    def install(self):
+        def run(label, command, timeout):
+            print(f"{label} starting (limit {timeout}s)", flush=True)
+            output = execute(TEMPLATE, SETUP + command, timeout)
+            detail = (
+                output.strip().splitlines()[-1][:160] if output.strip() else "ready"
+            )
+            print(f"{label} complete: {detail}", flush=True)
+            return detail
+
+        for label, (command, timeout) in INSTALL_STEPS.items():
+            with self.step(label) as notes:
+                try:
+                    notes.append(run(label, command, timeout))
+                except (RuntimeError, TimeoutError) as exc:
+                    if command != SLICER:
+                        raise
+                    if isinstance(exc, APIError) and "exec_timeout" not in str(exc):
+                        raise
+                    print(f"PrusaSlicer unavailable: {exc}", flush=True)
+                    notes.append("PrusaSlicer attempt failed; retried after recovery")
+                    run("C / dpkg recovery", RECOVER, 150)
+                    notes.append(run("C / fallback", FALLBACK, 180))
+
     def case(self, name, label, variant, spacing):
         params = {
             "hole_spacing_mm": spacing,
@@ -220,7 +303,7 @@ class Gate:
             "variant": variant,
         }
         script = (
-            "cd ~/spare && .venv/bin/python worker/cad_verify.py --out run <<< "
+            'cd ~/spare && "$(cat .worker-python)" worker/cad_verify.py --out run <<< '
             + shlex.quote(json.dumps(params))
         )
         with self.step(label + " / exec") as notes:
@@ -323,8 +406,7 @@ class Gate:
             notes.append(TEMPLATE + " (Sprites 2)")
         with self.step("limit") as notes:
             notes.append(limit(TEMPLATE, info))
-        with self.step("install + curl control"):
-            execute(TEMPLATE, INSTALL, 600)
+        self.install()
         with self.step("upload"):
             execute(
                 TEMPLATE,
