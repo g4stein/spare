@@ -1,8 +1,11 @@
 """SPARE manual gate. API contract: https://api.sprites.dev/openapi.json?version=2026-12-01"""
 
+import base64
+import hashlib
 import html
 import json
 import os
+import re
 import secrets
 import shlex
 import sys
@@ -106,7 +109,7 @@ class APIError(RuntimeError):
         super().__init__(f"HTTP {status} {body}")
 
 
-def decode(response, stream):
+def decode(response, stream, on_event=None):
     if stream:
         events = (json.loads(line) for line in response if line.strip())
     else:
@@ -116,13 +119,15 @@ def decode(response, stream):
     for event in events:
         if event.get("type") == "error" or event.get("error"):
             raise APIError(response.status, json.dumps(event, ensure_ascii=False))
+        if on_event:
+            on_event(event)
         final = event
     if stream and not final:
         raise APIError(response.status, "Empty event stream")
     return final
 
 
-def request(method, path="", body=None, timeout=120):
+def request(method, path="", body=None, timeout=120, on_event=None):
     token = os.environ.get("SPRITES_API_TOKEN")
     if not token:
         raise RuntimeError(f"Missing SPRITES_API_TOKEN for {ORG}")
@@ -146,18 +151,25 @@ def request(method, path="", body=None, timeout=120):
                 "application/ndjson",
             )
             return decode(
-                response, stream or path.endswith(("/exec", "/fork", "/checkpoint"))
+                response,
+                stream or path.endswith(("/exec", "/fork", "/checkpoint")),
+                on_event,
             )
     except HTTPError as exc:
         raise APIError(exc.code, exc.read().decode(errors="replace")) from exc
 
 
-def execute(name, script, timeout=210, *, worker=False):
+def execute(name, script, timeout=210, *, worker=False, on_event=None):
     result = request(
         "POST",
         f"/{name}/exec",
-        {"argv": ["bash", "-c", script], "timeout_ms": timeout * 1000, "stream": False},
+        {
+            "argv": ["bash", "-lc", script],
+            "timeout_ms": timeout * 1000,
+            "stream": on_event is not None,
+        },
         timeout + 30,
+        **({"on_event": on_event} if on_event else {}),
     )
     if result.get("type") != "exec" or result.get("truncated") or result.get("lossy"):
         raise RuntimeError("Missing or incomplete exec result")
@@ -176,6 +188,34 @@ def execute(name, script, timeout=210, *, worker=False):
             + result.get("stdout", "")[-650:]
         )
     return result.get("stdout", "")
+
+
+def upload(name, relative, data):
+    """Keep every argv element small. Verify bytes before the atomic rename."""
+    if (
+        not re.fullmatch(r"[a-zA-Z0-9_./-]+", relative)
+        or ".." in relative
+        or relative.startswith("/")
+    ):
+        raise ValueError("Invalid upload path")
+    target = f"~/spare/{relative}"
+    tmp = f"{target}.{secrets.token_hex(6)}"
+    encoded = base64.b64encode(data).decode("ascii")
+    execute(name, f"umask 077; mkdir -p $(dirname {target}) && : > {tmp}", 30)
+    try:
+        for i in range(0, len(encoded), 3072):
+            execute(
+                name, f"printf %s '{encoded[i : i + 3072]}' | base64 -d >> {tmp}", 30
+            )
+        digest = hashlib.sha256(data).hexdigest()
+        execute(
+            name,
+            f'test "$(sha256sum {tmp} | cut -d " " -f1)" = {digest} && mv -f {tmp} {target}',
+            30,
+        )
+    except Exception:
+        execute(name, f"rm -f {tmp}", 30)
+        raise
 
 
 def ensure_template():
@@ -408,12 +448,7 @@ class Gate:
             notes.append(limit(TEMPLATE, info))
         self.install()
         with self.step("upload"):
-            execute(
-                TEMPLATE,
-                "cat > ~/spare/worker/cad_verify.py <<'SPARE_EOF'\n"
-                + WORKER.read_text()
-                + "\nSPARE_EOF\n",
-            )
+            upload(TEMPLATE, "worker/cad_verify.py", WORKER.read_bytes())
         self.case(TEMPLATE, "117 mm", "minimal", 117)
         self.case(TEMPLATE, "12 mm", "minimal", 12)
         with self.step("checkpoint") as notes:
